@@ -22,7 +22,7 @@ import torch
 from jackdaw.env import ActionType, BalatroGymnasiumEnv, DirectAdapter
 
 from eval_play import fmt_action, load_model
-from model import encode_action_tables, enrich_pack_cards_inplace
+from model import BossBlindCache, encode_action_tables, enrich_obs_inplace
 from train_ppo import make_reward
 
 HTML_TEMPLATE = """<!DOCTYPE html>
@@ -268,18 +268,19 @@ def record_run(env: BalatroGymnasiumEnv, model, ckpt: dict, seed: int, greedy: b
     obs, _ = env.reset(seed=seed)
     frames = []
     tot_r = 0.0
+    boss_cache = BossBlindCache()
     while True:
         pv = env.player_view()
         raw_table = env._core.action_table()
-        if obs["entity_counts"][4] > 0:
-            enrich_pack_cards_inplace(obs["pack_card"], env.game)
+        enrich_obs_inplace(obs, env.game, boss_cache=boss_cache)
         b_obs = {k: np.expand_dims(v, 0) for k, v in obs.items()}
         cands = encode_action_tables([raw_table], b_obs["shop_item"], b_obs["entity_counts"])
         with torch.no_grad():
-            h, val = model.encode_state(
-                {k: torch.as_tensor(v, dtype=torch.float32) for k, v in b_obs.items()}
-            )
-            logits = model.score_candidates(h, {k: torch.as_tensor(v) for k, v in cands.items()})[0]
+            obs_t = {k: torch.as_tensor(v, dtype=torch.float32) for k, v in b_obs.items()}
+            h, val = model.encode_state(obs_t)
+            logits = model.score_candidates(
+                h, {k: torch.as_tensor(v) for k, v in cands.items()}, obs_t
+            )[0]
             probs = torch.softmax(logits, dim=-1)
             topk = torch.topk(probs, min(3, len(raw_table)))
             if greedy:

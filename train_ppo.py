@@ -28,15 +28,18 @@ from jackdaw.env.rust_gym import MAX_ACTIONS
 from archive_env import HybridBalatroVecEnv
 from model import (
     BalatroTransformer,
+    D_CAND_PREVIEW,
     D_CONSUMABLE,
     D_GLOBAL,
     D_JOKER,
     D_PLAYING_CARD,
     D_SHOP,
+    D_THREAT,
     MAX_CONS,
     MAX_HAND,
     MAX_JOKER,
     MAX_PACK,
+    MAX_PLAY_PREVIEW,
     MAX_SHOP,
     encode_action_tables,
 )
@@ -74,6 +77,7 @@ JOKER_FREE_TYPES = frozenset(
         int(ActionType.SwapJokersRight),
     }
 )
+ALL_FREE_TYPES = HAND_FREE_TYPES | JOKER_FREE_TYPES
 IN_ROUND_ECON_TYPES = frozenset(
     {
         int(ActionType.PlayHand),
@@ -83,17 +87,24 @@ IN_ROUND_ECON_TYPES = frozenset(
 CASHOUT_TYPE = int(ActionType.CashOut)
 
 
-def make_reward() -> ShapedReward:
+def make_reward(win_heavy: bool = False) -> ShapedReward:
     """Balanced shaped reward computed natively in Rust by `BalatroVectorEnv`.
 
-    Scales cleanly from Ante 1 through Ante 8 without rewarding shop stalling:
-    - Blind progress: up to +0.4 per blind for chips scored toward target
-    - Blind beaten: +2.5 * (ante / 8)  (+0.31 on Ante 1 .. +2.50 on Ante 8)
-    - Boss bonus:   +1.25 * (ante / 8)
-    - Hands left:   +0.12 per leftover hand on blind clear (encourages high-scoring hands & economy)
-    - Win / Loss:   +12.0 for winning Ante 8 / -0.5 for losing
-    - Step costs:   -0.002 normal, -0.005 in shop (discourages aimless swaps/rerolls)
+    When `win_heavy=True`, slashes mid-game dense shaping ~3x and makes clearing Ante 8 Boss
+    worth +36.0 (vs -3.0 loss, keeping total return inside HL-Gauss [-5, 65]) so strong SFT
+    policies optimize true Ante-8 win rate instead of farming Ante 5-7 survival rounds.
     """
+    if win_heavy:
+        return ShapedReward(
+            step_cost=0.001,
+            shop_step_cost=0.003,
+            blind_beaten=0.8,
+            boss_beaten=0.4,
+            hands_left=0.04,
+            score_progress=0.15,
+            win=36.0,
+            loss=3.0,
+        )
     return ShapedReward(
         step_cost=0.002,
         shop_step_cost=0.005,
@@ -118,11 +129,13 @@ def save_checkpoint(
     """Atomically write checkpoint so eval_play.py can read it safely mid-training."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp_path = f"{path}.tmp"
+    saved_args = dict(vars(args))
+    saved_args.update(model.model_config())
     torch.save(
         {
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
-            "args": vars(args),
+            "args": saved_args,
             "global_step": global_step,
             "total_episodes": total_episodes,
             "best_rounds": best_rounds,
@@ -130,6 +143,21 @@ def save_checkpoint(
         tmp_path,
     )
     os.replace(tmp_path, path)
+
+
+def build_ppo_optimizer(model: nn.Module, lr: float, emb_fix: bool = True) -> torch.optim.Optimizer:
+    """AnteZero `emb_fix`: route nn.Embedding weights to eps=1e-8, wd=0.0 so they don't lag 30x."""
+    if not emb_fix:
+        return torch.optim.Adam(model.parameters(), lr=lr, eps=1e-5)
+    emb_ids = {id(p) for m in model.modules() if isinstance(m, nn.Embedding) for p in m.parameters()}
+    emb_params = [p for p in model.parameters() if id(p) in emb_ids]
+    other_params = [p for p in model.parameters() if id(p) not in emb_ids]
+    groups = []
+    if other_params:
+        groups.append({"params": other_params, "lr": lr, "eps": 1e-5, "weight_decay": 0.0})
+    if emb_params:
+        groups.append({"params": emb_params, "lr": lr, "eps": 1e-8, "weight_decay": 0.0})
+    return torch.optim.Adam(groups)
 
 
 def obs_to_tensors(obs: dict[str, np.ndarray], device: torch.device) -> dict[str, torch.Tensor]:
@@ -165,20 +193,12 @@ def train(args: argparse.Namespace) -> None:
         archive_envs=args.archive_envs,
         back_keys=back_keys,
         stakes=[args.stake],
-        reward_fn=make_reward(),
+        reward_fn=make_reward(win_heavy=args.win_heavy_reward),
         env_threads=args.env_threads,
         min_archive_ante=args.min_archive_ante,
         archive_cap=args.archive_cap,
         seed=args.seed,
     )
-
-    model = BalatroTransformer(
-        d_model=args.d_model,
-        n_heads=args.n_heads,
-        n_layers=args.n_layers,
-        ffn_dim=args.d_model * 2,
-    ).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, eps=1e-5)
 
     start_step = 0
     total_episodes = 0
@@ -186,20 +206,49 @@ def train(args: argparse.Namespace) -> None:
     ref_model: BalatroTransformer | None = None
     if args.resume:
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model_state_dict"])
-        if "optimizer_state_dict" in ckpt and args.critic_warmup == 0:
+        cfg = dict(ckpt.get("args") or {})
+        adding_threat = bool(args.enable_dps_threat and not cfg.get("use_dps_threat", False))
+        if args.enable_dps_threat:
+            cfg["use_dps_threat"] = True
+        model = BalatroTransformer.from_config(cfg).to(device)
+        missing, unexpected = model.load_state_dict(ckpt["model_state_dict"], strict=not adding_threat)
+        if missing:
+            print(f"  [warmstart] zero-initialized new modules: {missing}")
+        optimizer = build_ppo_optimizer(model, lr=args.lr, emb_fix=not args.no_emb_fix)
+        if (
+            "optimizer_state_dict" in ckpt
+            and args.critic_warmup == 0
+            and not adding_threat
+            and args.no_emb_fix
+        ):
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         start_step = int(ckpt.get("global_step", 0))
         total_episodes = int(ckpt.get("total_episodes", 0))
-        best_rounds = float(ckpt.get("best_rounds", -1.0))
+        best_rounds = float(ckpt.get("best_rounds", -1.0)) if not args.reset_best else -1.0
         if args.sft_kl_coef > 0:
             ref_model = copy.deepcopy(model).eval()
             for p in ref_model.parameters():
                 p.requires_grad_(False)
         print(
             f"Resumed from {args.resume} (step={start_step:,}, episodes={total_episodes:,}, "
-            f"critic_warmup={args.critic_warmup}, sft_kl_coef={args.sft_kl_coef})"
+            f"critic_warmup={args.critic_warmup}, sft_kl_coef={args.sft_kl_coef}, "
+            f"emb_fix={not args.no_emb_fix}, cfg={model.model_config()})"
         )
+    else:
+        model = BalatroTransformer(
+            d_model=args.d_model,
+            n_heads=args.n_heads,
+            n_layers=args.n_layers,
+            ffn_dim=args.d_model * 2,
+            use_dps_threat=args.enable_dps_threat,
+        ).to(device)
+        optimizer = build_ppo_optimizer(model, lr=args.lr, emb_fix=not args.no_emb_fix)
+
+    ema_model: BalatroTransformer | None = None
+    if args.ema_decay > 0.0:
+        ema_model = copy.deepcopy(model).eval()
+        for p in ema_model.parameters():
+            p.requires_grad_(False)
 
     n_params = sum(p.numel() for p in model.parameters())
     print(
@@ -211,21 +260,30 @@ def train(args: argparse.Namespace) -> None:
     )
 
     # Pre-allocate rollout buffers in numpy (compact RAM footprint)
+    active_obs_shapes = dict(OBS_SHAPES)
+    if model.use_dps_threat:
+        active_obs_shapes["threat"] = (D_THREAT,)
     obs_buf = {
         k: np.zeros((num_steps, num_envs, *shape), dtype=np.float32)
-        for k, shape in OBS_SHAPES.items()
+        for k, shape in active_obs_shapes.items()
     }
     cand_buf = {
         k: np.zeros((num_steps, num_envs, MAX_ACTIONS), dtype=dt)
         for k, dt in CAND_SPECS.items()
     }
     n_legal_buf = np.zeros((num_steps, num_envs), dtype=np.int16)
+    preview_buf = (
+        np.zeros((num_steps, num_envs, MAX_PLAY_PREVIEW, D_CAND_PREVIEW), dtype=np.float16)
+        if model.use_cand_preview
+        else None
+    )
 
     actions_buf = np.zeros((num_steps, num_envs), dtype=np.int64)
     logprobs_buf = np.zeros((num_steps, num_envs), dtype=np.float32)
     rewards_buf = np.zeros((num_steps, num_envs), dtype=np.float32)
     dones_buf = np.zeros((num_steps, num_envs), dtype=np.float32)
     values_buf = np.zeros((num_steps, num_envs), dtype=np.float32)
+    win_target_buf = np.full((num_steps, num_envs), -1.0, dtype=np.float32)
 
     # Episode tracking (fresh Ante-1 runs tracked separately from Go-Explore archive runs)
     ep_ret = np.zeros(num_envs, dtype=np.float64)
@@ -285,8 +343,9 @@ def train(args: argparse.Namespace) -> None:
     print("-" * len(header))
 
     env_arange = np.arange(num_envs)
+    seen_free_hashes: list[set[str]] = [set() for _ in range(num_envs)]
     critic_optimizer = (
-        torch.optim.Adam(model.value_head.parameters(), lr=args.critic_warmup_lr, eps=1e-5)
+        torch.optim.Adam(model.critic_parameters(), lr=args.critic_warmup_lr, eps=1e-5)
         if args.critic_warmup > 0
         else None
     )
@@ -299,6 +358,8 @@ def train(args: argparse.Namespace) -> None:
         frac = 1.0 - eff_upd / eff_total
         lr_now = args.lr * (0.15 + 0.85 * frac)
         ent_coef_now = args.ent_coef_end + (args.ent_coef - args.ent_coef_end) * frac
+        sft_kl_end = args.sft_kl_coef if args.sft_kl_end < 0 else args.sft_kl_end
+        sft_kl_coef_now = sft_kl_end + (args.sft_kl_coef - sft_kl_end) * frac
         for pg in optimizer.param_groups:
             pg["lr"] = lr_now
 
@@ -308,11 +369,11 @@ def train(args: argparse.Namespace) -> None:
         model.eval()
         free_moves_in_rollout = 0
         econ_reward_in_rollout = 0.0
+        win_target_buf.fill(-1.0)
+        ep_start_t = np.zeros(num_envs, dtype=np.int64)
         for t in range(num_steps):
             global_step += num_envs
             steps_this_run += num_envs
-            for k in obs_buf:
-                obs_buf[k][t] = obs[k]
 
             raw_tables = envs.action_tables()
             cands = encode_action_tables(raw_tables, obs["shop_item"], obs["entity_counts"])
@@ -320,10 +381,22 @@ def train(args: argparse.Namespace) -> None:
             n_legal_buf[t] = cands["n_legal"]
             for k in cand_buf:
                 cand_buf[k][t, :, :k_step] = cands[k]
+            cands_t = cands_to_tensors(cands, device)
+            if preview_buf is not None:
+                prev_t_np = envs.compute_previews(raw_tables)
+                preview_buf[t] = prev_t_np
+                k_p = min(k_step, MAX_PLAY_PREVIEW)
+                cands_t["cand_preview"] = torch.as_tensor(
+                    prev_t_np[:, :k_p, :], dtype=torch.float32, device=device
+                )
+            if model.use_dps_threat:
+                obs["threat"] = envs.compute_threats()
+            for k in obs_buf:
+                obs_buf[k][t] = obs[k]
 
             with torch.no_grad():
                 action, logprob, _, value = model.get_action_and_value(
-                    obs_to_tensors(obs, device), cands_to_tensors(cands, device)
+                    obs_to_tensors(obs, device), cands_t
                 )
 
             act_np = action.cpu().numpy()
@@ -333,23 +406,46 @@ def train(args: argparse.Namespace) -> None:
 
             prev_dollars = envs.dollars.copy()
             chosen_types = cands["cand_type"][env_arange, act_np]
+            for i in range(num_envs):
+                if int(chosen_types[i]) == int(ActionType.RerollBoss):
+                    envs.invalidate_boss(i)
+            if args.revisit_free_penalty > 0:
+                for i in range(num_envs):
+                    if int(chosen_types[i]) in ALL_FREE_TYPES:
+                        seen_free_hashes[i].add(envs.state_hash(i))
+
             next_obs, rewards, terminated, truncated, finished = envs.step(act_np)
             done = terminated | truncated
             curr_dollars = envs.dollars
 
-            # 1. Explicit penalty on wasted free moves (kept legal so agent discovers value)
+            # 1. Free-move penalty: state_hash() revisit penalty kills ping-pong/no-op loops
+            #    while keeping novel card/Joker reordering (Lucky/Mult before Glass, Photochad) cheap!
             # 2. Anti-hack economy shaping:
             #    - CashOut payout (blind reward + leftover hands + interest up to $25 + Gold/Econ Jokers)
             #    - Mid-round money earned ONLY on PlayHand/Discard (Gold Seal, Lucky, Mail-In Rebate, etc.)
             #    - Never triggers on SellJoker/SellConsumable (prevents dump-before-dying exploit)
             for i in range(num_envs):
                 ct = int(chosen_types[i])
-                if ct in HAND_FREE_TYPES:
-                    rewards[i] -= args.hand_free_penalty
+                if ct in ALL_FREE_TYPES:
                     free_moves_in_rollout += 1
-                elif ct in JOKER_FREE_TYPES:
-                    rewards[i] -= args.joker_free_penalty
-                    free_moves_in_rollout += 1
+                    if args.revisit_free_penalty > 0:
+                        if done[i]:
+                            seen_free_hashes[i].clear()
+                            rewards[i] -= args.novel_free_penalty
+                        else:
+                            post_h = envs.state_hash(i)
+                            if post_h in seen_free_hashes[i]:
+                                rewards[i] -= args.revisit_free_penalty
+                            else:
+                                rewards[i] -= args.novel_free_penalty
+                                seen_free_hashes[i].add(post_h)
+                    elif ct in HAND_FREE_TYPES:
+                        rewards[i] -= args.hand_free_penalty
+                    else:
+                        rewards[i] -= args.joker_free_penalty
+                else:
+                    if seen_free_hashes[i]:
+                        seen_free_hashes[i].clear()
 
                 if not done[i] and args.econ_reward_coef > 0:
                     delta_d = int(curr_dollars[i] - prev_dollars[i])
@@ -372,6 +468,8 @@ def train(args: argparse.Namespace) -> None:
             ep_len += 1
             for fin in finished:
                 i = fin["env_idx"]
+                win_target_buf[ep_start_t[i] : t + 1, i] = 1.0 if fin["won"] else 0.0
+                ep_start_t[i] = t + 1
                 if fin["is_archive"]:
                     recent_arch_wins.append(fin["won"])
                     recent_arch_rounds.append(fin["rounds"])
@@ -391,6 +489,8 @@ def train(args: argparse.Namespace) -> None:
         # 2. Compute GAE advantages & returns
         # ------------------------------------------------------------------
         with torch.no_grad():
+            if model.use_dps_threat:
+                obs["threat"] = envs.compute_threats()
             next_value = model.get_value(obs_to_tensors(obs, device)).cpu().numpy()
 
         advantages = np.zeros_like(rewards_buf)
@@ -404,7 +504,7 @@ def train(args: argparse.Namespace) -> None:
         returns = advantages + values_buf
 
         # Flatten (T, E, ...) -> (B, ...)
-        b_obs = {k: v.reshape(batch_size, *OBS_SHAPES[k]) for k, v in obs_buf.items()}
+        b_obs = {k: v.reshape(batch_size, *active_obs_shapes[k]) for k, v in obs_buf.items()}
         b_cand = {k: v.reshape(batch_size, MAX_ACTIONS) for k, v in cand_buf.items()}
         b_n_legal = n_legal_buf.reshape(batch_size)
         b_actions = actions_buf.reshape(batch_size)
@@ -412,6 +512,12 @@ def train(args: argparse.Namespace) -> None:
         b_advantages = advantages.reshape(batch_size)
         b_returns = returns.reshape(batch_size)
         b_values = values_buf.reshape(batch_size)
+        b_win_target = win_target_buf.reshape(batch_size)
+        b_preview = (
+            preview_buf.reshape(batch_size, MAX_PLAY_PREVIEW, D_CAND_PREVIEW)
+            if preview_buf is not None
+            else None
+        )
 
         # ------------------------------------------------------------------
         # 3. PPO policy & value update epochs
@@ -434,28 +540,44 @@ def train(args: argparse.Namespace) -> None:
                     k: torch.as_tensor(v[mb, :mb_k], device=device) for k, v in b_cand.items()
                 }
                 mb_cands["n_legal"] = torch.as_tensor(b_n_legal[mb], device=device)
+                if b_preview is not None:
+                    k_p = min(mb_k, MAX_PLAY_PREVIEW)
+                    mb_cands["cand_preview"] = torch.as_tensor(
+                        b_preview[mb, :k_p, :], dtype=torch.float32, device=device
+                    )
 
                 mb_actions = torch.as_tensor(b_actions[mb], dtype=torch.long, device=device)
                 mb_old_logprobs = torch.as_tensor(b_logprobs[mb], dtype=torch.float32, device=device)
                 mb_adv = torch.as_tensor(b_advantages[mb], dtype=torch.float32, device=device)
                 mb_ret = torch.as_tensor(b_returns[mb], dtype=torch.float32, device=device)
                 mb_old_val = torch.as_tensor(b_values[mb], dtype=torch.float32, device=device)
+                mb_win = torch.as_tensor(b_win_target[mb], dtype=torch.float32, device=device)
 
                 if in_warmup:
                     # Critic-only warmup: freeze Transformer backbone & Actor so untrained Critic
                     # calibrates V(s) cleanly without corrupting the SFT policy!
                     with torch.no_grad():
                         h, _ = model.encode_state(mb_obs)
-                        logits = model.score_candidates(h, mb_cands)
+                        logits = model.score_candidates(h, mb_cands, mb_obs)
                         probs = torch.softmax(logits, dim=-1)
                         log_probs = torch.log_softmax(logits, dim=-1)
                         ent_val = -(probs * log_probs.clamp(min=-1e4)).sum(dim=-1).mean().item()
-                    new_value = model.value_head(h[:, 0]).squeeze(-1)
-                    v_loss = 0.5 * ((new_value - mb_ret) ** 2).mean()
+                    new_value, cat_logits, win_logit = model.predict_value_dist(
+                        h[:, 0], mb_obs["global"]
+                    )
+                    if model.use_hl_gauss_critic and cat_logits is not None:
+                        v_loss = model.hl_gauss(cat_logits, mb_ret)
+                        if win_logit is not None and torch.any(mb_win >= 0.0):
+                            wm = mb_win >= 0.0
+                            v_loss = v_loss + args.win_prob_coef * F.binary_cross_entropy_with_logits(
+                                win_logit[wm], mb_win[wm]
+                            )
+                    else:
+                        v_loss = 0.5 * ((new_value - mb_ret) ** 2).mean()
                     assert critic_optimizer is not None
                     critic_optimizer.zero_grad()
                     v_loss.backward()
-                    nn.utils.clip_grad_norm_(model.value_head.parameters(), args.max_grad_norm)
+                    nn.utils.clip_grad_norm_(model.critic_parameters(), args.max_grad_norm)
                     critic_optimizer.step()
 
                     pg_losses.append(0.0)
@@ -468,8 +590,11 @@ def train(args: argparse.Namespace) -> None:
                 # Normalize advantages per minibatch
                 mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
 
-                h, new_value = model.encode_state(mb_obs)
-                logits = model.score_candidates(h, mb_cands)
+                h, _ = model.encode_state(mb_obs)
+                new_value, cat_logits, win_logit = model.predict_value_dist(
+                    h[:, 0], mb_obs["global"]
+                )
+                logits = model.score_candidates(h, mb_cands, mb_obs)
                 dist = torch.distributions.Categorical(logits=logits)
                 new_logprob = dist.log_prob(mb_actions)
                 entropy = dist.entropy()
@@ -486,19 +611,29 @@ def train(args: argparse.Namespace) -> None:
                 pg_loss2 = -mb_adv * torch.clamp(ratio, 1.0 - args.clip_coef, 1.0 + args.clip_coef)
                 pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
-                # Clipped value loss
-                v_clipped = mb_old_val + torch.clamp(
-                    new_value - mb_old_val, -args.clip_coef, args.clip_coef
-                )
-                v_loss = 0.5 * torch.max((new_value - mb_ret) ** 2, (v_clipped - mb_ret) ** 2).mean()
+                # Value loss: 64-bin HL-Gauss cross-entropy (+ win_prob BCE) OR clipped MSE
+                if model.use_hl_gauss_critic and cat_logits is not None:
+                    v_loss = model.hl_gauss(cat_logits, mb_ret)
+                    if win_logit is not None and torch.any(mb_win >= 0.0):
+                        wm = mb_win >= 0.0
+                        v_loss = v_loss + args.win_prob_coef * F.binary_cross_entropy_with_logits(
+                            win_logit[wm], mb_win[wm]
+                        )
+                else:
+                    v_clipped = mb_old_val + torch.clamp(
+                        new_value - mb_old_val, -args.clip_coef, args.clip_coef
+                    )
+                    v_loss = 0.5 * torch.max(
+                        (new_value - mb_ret) ** 2, (v_clipped - mb_ret) ** 2
+                    ).mean()
 
                 # Optional LLM-style KL penalty anchoring policy gently to the frozen SFT model
                 sft_kl_val = 0.0
                 sft_kl_loss = torch.tensor(0.0, device=device)
-                if ref_model is not None and args.sft_kl_coef > 0:
+                if ref_model is not None and sft_kl_coef_now > 0:
                     with torch.no_grad():
                         ref_h, _ = ref_model.encode_state(mb_obs)
-                        ref_logits = ref_model.score_candidates(ref_h, mb_cands)
+                        ref_logits = ref_model.score_candidates(ref_h, mb_cands, mb_obs)
                         ref_logp = F.log_softmax(ref_logits, dim=-1)
                     cur_logp = F.log_softmax(logits, dim=-1)
                     cur_p = cur_logp.exp()
@@ -513,13 +648,18 @@ def train(args: argparse.Namespace) -> None:
                     pg_loss
                     - ent_coef_now * ent_loss
                     + args.vf_coef * v_loss
-                    + args.sft_kl_coef * sft_kl_loss
+                    + sft_kl_coef_now * sft_kl_loss
                 )
 
                 optimizer.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
                 optimizer.step()
+                if ema_model is not None:
+                    with torch.no_grad():
+                        d = args.ema_decay
+                        for ep, mp in zip(ema_model.parameters(), model.parameters()):
+                            ep.mul_(d).add_(mp, alpha=1.0 - d)
 
                 pg_losses.append(pg_loss.item())
                 v_losses.append(v_loss.item())
@@ -609,13 +749,26 @@ def train(args: argparse.Namespace) -> None:
             save_checkpoint(
                 args.save_path, model, optimizer, args, global_step, total_episodes, best_rounds
             )
-            if len(recent_rounds) >= 50 and mean_rounds > best_rounds:
-                best_rounds = mean_rounds
+            if ema_model is not None:
                 base, ext = os.path.splitext(args.save_path)
-                best_path = f"{base}_best{ext}"
                 save_checkpoint(
-                    best_path, model, optimizer, args, global_step, total_episodes, best_rounds
+                    f"{base}_ema{ext}", ema_model, optimizer, args, global_step, total_episodes, best_rounds
                 )
+            if len(recent_rounds) >= 50:
+                score_now = win_rate if args.win_heavy_reward else mean_rounds
+                if score_now > best_rounds:
+                    best_rounds = score_now
+                    base, ext = os.path.splitext(args.save_path)
+                    best_path = f"{base}_best{ext}"
+                    save_checkpoint(
+                        best_path,
+                        ema_model if ema_model is not None else model,
+                        optimizer,
+                        args,
+                        global_step,
+                        total_episodes,
+                        best_rounds,
+                    )
 
     if writer is not None:
         writer.close()
@@ -661,13 +814,22 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--critic-warmup", type=int, default=0, help="Updates to train only value_head before unfreezing policy (for SFT->PPO)")
     p.add_argument("--critic-warmup-lr", type=float, default=1e-3)
     p.add_argument("--sft-kl-coef", type=float, default=0.0, help="Optional KL penalty to frozen resumed SFT policy")
+    p.add_argument("--sft-kl-end", type=float, default=-1.0, help="Final SFT KL coef after linear annealing (<0 keeps constant)")
     p.add_argument("--archive-envs", type=int, default=8, help="Envs resetting from high-Ante archive")
     p.add_argument("--min-archive-ante", type=int, default=3)
     p.add_argument("--archive-cap", type=int, default=48)
     p.add_argument("--hand-free-penalty", type=float, default=0.10)
     p.add_argument("--joker-free-penalty", type=float, default=0.06)
+    p.add_argument("--revisit-free-penalty", type=float, default=0.15, help="Steep penalty on ping-pong/no-op free moves (state_hash revisit); set 0 for flat legacy penalties")
+    p.add_argument("--novel-free-penalty", type=float, default=0.005, help="Tiny tie-breaker cost for novel card/Joker reordering when revisit penalty is active")
     p.add_argument("--econ-reward-coef", type=float, default=0.02, help="Reward per dollar earned on CashOut or in-round Play/Discard")
     p.add_argument("--econ-dollar-cap", type=int, default=20, help="Per-step cap on rewarded dollars to prevent outlier spikes")
+    p.add_argument("--win-prob-coef", type=float, default=0.1, help="BCE weight on win_prob_head when using v4.5 HL-Gauss critic")
+    p.add_argument("--ema-decay", type=float, default=0.0, help="Optional EMA weight decay (e.g. 0.995 saves <save_path>_ema.pt)")
+    p.add_argument("--win-heavy-reward", action="store_true", help="Slash mid-game shaping ~3x and boost Ante-8 win to +36 / loss -3")
+    p.add_argument("--enable-dps-threat", action="store_true", help="v4.6: Enable zero-init Boss DPS Threat Meter (safe to warmstart from v4.5 ckpts)")
+    p.add_argument("--no-emb-fix", action="store_true", help="Disable AnteZero emb_fix (eps=1e-8, wd=0.0 for embeddings)")
+    p.add_argument("--reset-best", action="store_true", help="Reset best_rounds tracker on resume")
     p.add_argument("--cpu", action="store_true")
     return p.parse_args()
 

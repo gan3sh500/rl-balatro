@@ -36,7 +36,13 @@ from jackdaw.engine.data import load
 from jackdaw.env import ActionType, BalatroGymnasiumEnv, DirectAdapter
 from jackdaw.env.rust_gym import MAX_ACTIONS
 
-from model import encode_action_tables, enrich_pack_cards_inplace
+from model import (
+    AUX_PLAY_SAMPLES,
+    BossBlindCache,
+    encode_action_tables,
+    enrich_obs_inplace,
+    sample_aux_play_targets,
+)
 from train_ppo import make_reward
 
 _CENTERS = load("centers")
@@ -1115,73 +1121,120 @@ def choose_teacher_action(
 # ---------------------------------------------------------------------------
 
 
-def _run_seed(args_tuple: tuple[int, str, int, bool]) -> dict[str, Any]:
-    seed, deck, stake, record_steps = args_tuple
+def _run_seed(args_tuple: tuple[int, str, int, bool, int]) -> dict[str, Any]:
+    seed, deck, stake, record_steps, min_ante = args_tuple
+    endless = min_ante > 9
     env = BalatroGymnasiumEnv(
         adapter_factory=DirectAdapter,
         back_keys=[deck],
         stakes=[stake],
         reward_fn=make_reward(),
+        end_on_win=not endless,
     )
+
+    # Pass 1 (fast): run without recording obs/candidates so rejected seeds pay zero copy/encode cost
     obs, _ = env.reset(seed=seed)
-
-    # Record compact transitions only if requested (keep only winning runs at the end!)
-    step_obs: list[dict[str, np.ndarray]] = []
-    step_cands: list[dict[str, np.ndarray]] = []
-    step_actions: list[int] = []
     step_count = 0
-
     while True:
         g = env.game
-        if obs["entity_counts"][4] > 0:
-            enrich_pack_cards_inplace(obs["pack_card"], g)
         pv = env.player_view()
         raw_table = env._core.action_table()
         act_idx = choose_teacher_action(g, pv, raw_table)
-
-        if record_steps:
-            b_obs = {k: np.expand_dims(v, 0) for k, v in obs.items()}
-            cands = encode_action_tables([raw_table], b_obs["shop_item"], b_obs["entity_counts"])
-            step_obs.append({k: v.copy() for k, v in obs.items()})
-            step_cands.append({k: v[0] for k, v in cands.items()})
-            step_actions.append(act_idx)
-
         obs, _, term, trunc, info = env.step(act_idx)
         step_count += 1
         if term or trunc:
             won = bool(info.get("balatro/won", False))
             ante = int(info.get("balatro/ante_reached", 1))
             rounds = int(info.get("balatro/rounds_beaten", 0))
-            res: dict[str, Any] = {
-                "seed": seed,
-                "deck": deck,
-                "won": won,
-                "ante": ante,
-                "rounds": rounds,
-                "steps": step_count,
-            }
-            if record_steps and won:
-                res["obs"] = step_obs
-                res["cands"] = step_cands
-                res["actions"] = step_actions
+            qualified = (ante >= min_ante) if endless else won
+            break
+
+    res: dict[str, Any] = {
+        "seed": seed,
+        "deck": deck,
+        "won": won,
+        "qualified": qualified,
+        "ante": ante,
+        "rounds": rounds,
+        "steps": step_count,
+    }
+    if not (record_steps and qualified):
+        return res
+
+    # Pass 2 (deterministic replay): only qualifying runs pay observation/action-table/aux encoding cost
+    obs, _ = env.reset(seed=seed)
+    step_obs: list[dict[str, np.ndarray]] = []
+    step_cands: list[dict[str, np.ndarray]] = []
+    step_actions: list[int] = []
+    step_aux_bits: list[np.ndarray] = []
+    step_aux_score: list[np.ndarray] = []
+    step_aux_deb: list[np.ndarray] = []
+    step_aux_valid: list[np.ndarray] = []
+    boss_cache = BossBlindCache()
+    aux_rng = np.random.default_rng(seed * 31 + 7)
+    last_safe_len = 0
+
+    while True:
+        g = env.game
+        enrich_obs_inplace(obs, g, boss_cache=boss_cache)
+        pv = env.player_view()
+        if endless and pv.get("phase") == "blind_select":
+            last_safe_len = len(step_actions)
+        raw_table = env._core.action_table()
+        act_idx = choose_teacher_action(g, pv, raw_table)
+
+        b_obs = {k: np.expand_dims(v, 0) for k, v in obs.items()}
+        cands = encode_action_tables([raw_table], b_obs["shop_item"], b_obs["entity_counts"])
+        ab, asc, adeb, aval = sample_aux_play_targets(g, raw_table, act_idx, aux_rng, AUX_PLAY_SAMPLES)
+        step_obs.append({k: v.copy() for k, v in obs.items()})
+        step_cands.append({k: v[0] for k, v in cands.items()})
+        step_actions.append(act_idx)
+        step_aux_bits.append(ab)
+        step_aux_score.append(asc)
+        step_aux_deb.append(adeb)
+        step_aux_valid.append(aval)
+
+        obs, _, term, trunc, info = env.step(act_idx)
+        if term or trunc:
+            if endless and last_safe_len > 0:
+                step_obs = step_obs[:last_safe_len]
+                step_cands = step_cands[:last_safe_len]
+                step_actions = step_actions[:last_safe_len]
+                step_aux_bits = step_aux_bits[:last_safe_len]
+                step_aux_score = step_aux_score[:last_safe_len]
+                step_aux_deb = step_aux_deb[:last_safe_len]
+                step_aux_valid = step_aux_valid[:last_safe_len]
+            res["steps"] = len(step_actions)
+            res["obs"] = step_obs
+            res["cands"] = step_cands
+            res["actions"] = step_actions
+            res["aux_card_bits"] = np.stack(step_aux_bits, axis=0)
+            res["aux_log_score"] = np.stack(step_aux_score, axis=0)
+            res["aux_debuffed"] = np.stack(step_aux_deb, axis=0)
+            res["aux_valid"] = np.stack(step_aux_valid, axis=0)
             return res
 
 
-def benchmark(num_seeds: int, decks: list[str], stake: int, workers: int, start_seed: int) -> None:
+def benchmark(
+    num_seeds: int, decks: list[str], stake: int, workers: int, start_seed: int, min_ante: int = 9
+) -> None:
     t0 = time.perf_counter()
-    tasks = [(start_seed + i, decks[i % len(decks)], stake, False) for i in range(num_seeds)]
+    tasks = [(start_seed + i, decks[i % len(decks)], stake, False, min_ante) for i in range(num_seeds)]
     results = []
     with ProcessPoolExecutor(max_workers=workers) as ex:
         for res in ex.map(_run_seed, tasks):
             results.append(res)
     dt = time.perf_counter() - t0
     wins = sum(r["won"] for r in results)
+    quals = sum(r["qualified"] for r in results)
     antes = [r["ante"] for r in results]
     rounds = [r["rounds"] for r in results]
     steps = [r["steps"] for r in results]
     deck_label = decks[0] if len(decks) == 1 else f"ALL {len(decks)} DECKS"
     print(f"=== Teacher Benchmark ({num_seeds} seeds, {deck_label}, stake {stake}, {dt:.2f}s) ===")
     print(f"  Win rate (Ante 9) : {wins}/{num_seeds} ({100.0 * wins / num_seeds:.1f}%)")
+    if min_ante > 9:
+        print(f"  Qualified (A>={min_ante:2d}): {quals}/{num_seeds} ({100.0 * quals / num_seeds:.1f}%)")
     print(f"  Mean rounds beaten: {np.mean(rounds):.2f} (median {np.median(rounds):.1f}, max {np.max(rounds)})")
     print(f"  Mean ante reached : {np.mean(antes):.2f} (max {np.max(antes)})")
     print(f"  Mean ep length    : {np.mean(steps):.1f} steps")
@@ -1195,41 +1248,62 @@ def generate_dataset(
     stake: int,
     workers: int,
     start_seed: int,
+    min_ante: int = 9,
 ) -> None:
     t0 = time.perf_counter()
     wins_data: list[dict[str, Any]] = []
     deck_wins: Counter[str] = Counter()
+    ante_counts: Counter[int] = Counter()
     collected_steps = 0
     attempted = 0
     next_seed = start_seed
-    batch = max(workers * 4, 40)
+    batch = max(workers * 10, 100) if min_ante > 9 else max(workers * 4, 40)
 
-    goal_desc = f"{target_steps:,} winning steps" if target_steps > 0 else f"{target_wins:,} winning runs"
+    goal_desc = (
+        f"{target_steps:,} steps (min Ante {min_ante})"
+        if target_steps > 0
+        else f"{target_wins:,} runs (min Ante {min_ante})"
+    )
     print(
         f"Generating {goal_desc} across {len(decks)} deck(s) (stake {stake}) "
-        f"using {workers} workers..."
+        f"using {workers} workers...",
+        flush=True,
     )
     with ProcessPoolExecutor(max_workers=workers) as ex:
         while (target_steps > 0 and collected_steps < target_steps) or (
             target_steps == 0 and len(wins_data) < target_wins
         ):
-            tasks = [(next_seed + i, decks[(next_seed + i) % len(decks)], stake, True) for i in range(batch)]
+            tasks = [
+                (next_seed + i, decks[(next_seed + i) % len(decks)], stake, True, min_ante)
+                for i in range(batch)
+            ]
             next_seed += batch
             futures = [ex.submit(_run_seed, t) for t in tasks]
             for fut in as_completed(futures):
                 res = fut.result()
                 attempted += 1
-                if res["won"]:
+                if res["qualified"]:
                     if (target_steps > 0 and collected_steps < target_steps) or (
                         target_steps == 0 and len(wins_data) < target_wins
                     ):
                         wins_data.append(res)
                         collected_steps += len(res["actions"])
                         deck_wins[res["deck"]] += 1
+                        ante_counts[res["ante"]] += 1
+            elapsed = time.perf_counter() - t0
             rate = 100.0 * len(wins_data) / max(attempted, 1)
+            if target_steps > 0 and collected_steps > 0:
+                eta = elapsed * max(0, target_steps - collected_steps) / collected_steps
+                eta_str = f" | ETA {eta/60:.1f}m"
+            elif target_wins > 0 and len(wins_data) > 0:
+                eta = elapsed * max(0, target_wins - len(wins_data)) / len(wins_data)
+                eta_str = f" | ETA {eta/60:.1f}m"
+            else:
+                eta_str = ""
             print(
-                f"  wins={len(wins_data):4d} | steps={collected_steps:7,d} | "
-                f"attempted={attempted:5d} ({rate:4.1f}%) | elapsed={time.perf_counter()-t0:.1f}s",
+                f"  kept={len(wins_data):4d} | steps={collected_steps:7,d} | "
+                f"attempted={attempted:6d} ({rate:4.2f}%) | "
+                f"elapsed={elapsed:.1f}s{eta_str}",
                 flush=True,
             )
 
@@ -1264,6 +1338,7 @@ def generate_dataset(
     actions = np.empty((total_steps,), dtype=np.int64)
     seeds = np.array([w["seed"] for w in wins_data], dtype=np.int64)
     win_decks = np.array([w["deck"] for w in wins_data])
+    win_antes = np.array([w["ante"] for w in wins_data], dtype=np.int16)
     pos = 0
     for w in wins_data:
         for c, a in zip(w["cands"], w["actions"]):
@@ -1274,39 +1349,53 @@ def generate_dataset(
     packed["actions"] = actions
     packed["seeds"] = seeds
     packed["decks"] = win_decks
+    packed["antes"] = win_antes
+    packed["aux_card_bits"] = np.concatenate([w["aux_card_bits"] for w in wins_data], axis=0)
+    packed["aux_log_score"] = np.concatenate([w["aux_log_score"] for w in wins_data], axis=0)
+    packed["aux_debuffed"] = np.concatenate([w["aux_debuffed"] for w in wins_data], axis=0)
+    packed["aux_valid"] = np.concatenate([w["aux_valid"] for w in wins_data], axis=0)
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     np.savez_compressed(out_path, **packed)
     size_mb = os.path.getsize(out_path) / (1024 * 1024)
     dt = time.perf_counter() - t0
     print(
-        f"\nSaved {len(wins_data)} winning trajectories ({total_steps:,} steps, "
-        f"{total_steps/len(wins_data):.1f} steps/win) to {out_path} ({size_mb:.1f} MB) in {dt:.1f}s."
+        f"\nSaved {len(wins_data)} trajectories ({total_steps:,} steps, "
+        f"{total_steps/len(wins_data):.1f} steps/run) to {out_path} ({size_mb:.1f} MB) in {dt:.1f}s."
     )
-    print("Wins by deck:", dict(deck_wins.most_common()))
+    print("Runs by deck:", dict(deck_wins.most_common()))
+    print("Max Ante dist:", dict(sorted(ante_counts.items())))
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Multi-Deck Balatro Lookahead Teacher & SFT Generator")
     p.add_argument("--deck", type=str, default="b_checkered", help="Deck key or 'all' for all 15 decks")
     p.add_argument("--stake", type=int, default=1)
+    p.add_argument("--min-ante", type=int, default=9, help="Min Ante reached to keep (>9 enables Endless mode)")
     p.add_argument("--benchmark", type=int, default=0, help="Benchmark win rate on N unseen seeds")
-    p.add_argument("--generate", type=int, default=0, help="Generate N winning trajectories for SFT")
-    p.add_argument("--target-steps", type=int, default=0, help="Generate winning runs until >= N steps")
+    p.add_argument("--generate", type=int, default=0, help="Generate N qualifying trajectories for SFT")
+    p.add_argument("--target-steps", type=int, default=0, help="Generate qualifying runs until >= N steps")
     p.add_argument("--out", type=str, default="data/sft_wins.npz")
-    p.add_argument("--workers", type=int, default=10)
+    p.add_argument("--workers", type=int, default=6)
     p.add_argument("--start-seed", type=int, default=10_000)
     args = p.parse_args()
 
     decks = list(ALL_DECKS) if args.deck.lower() == "all" else [args.deck]
     if args.benchmark > 0:
-        benchmark(args.benchmark, decks, args.stake, args.workers, args.start_seed)
+        benchmark(args.benchmark, decks, args.stake, args.workers, args.start_seed, args.min_ante)
     if args.generate > 0 or args.target_steps > 0:
         generate_dataset(
-            args.generate, args.target_steps, args.out, decks, args.stake, args.workers, args.start_seed
+            args.generate,
+            args.target_steps,
+            args.out,
+            decks,
+            args.stake,
+            args.workers,
+            args.start_seed,
+            args.min_ante,
         )
     if args.benchmark == 0 and args.generate == 0 and args.target_steps == 0:
-        benchmark(60, decks, args.stake, args.workers, args.start_seed)
+        benchmark(60, decks, args.stake, args.workers, args.start_seed, args.min_ante)
 
 
 if __name__ == "__main__":

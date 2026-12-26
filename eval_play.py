@@ -23,7 +23,14 @@ from torch.distributions import Categorical
 
 from jackdaw.env import ActionType, BalatroGymnasiumEnv, DirectAdapter
 
-from model import BalatroTransformer, encode_action_tables, enrich_pack_cards_inplace
+from model import (
+    BalatroTransformer,
+    BossBlindCache,
+    compute_cand_previews,
+    encode_action_tables,
+    enrich_obs_inplace,
+    extract_rich_obs,
+)
 from train_ppo import make_reward
 
 SUIT_SYM = {"Spades": "♠", "Hearts": "♥", "Diamonds": "♦", "Clubs": "♣"}
@@ -109,14 +116,10 @@ def fmt_action(raw_act: tuple[int, int | None, list[int] | None], pv: dict) -> s
 def load_model(checkpoint_path: str, device: torch.device) -> tuple[BalatroTransformer, dict]:
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
     saved_args = ckpt.get("args", {})
-    d_model = saved_args.get("d_model", 64)
-    model = BalatroTransformer(
-        d_model=d_model,
-        n_heads=saved_args.get("n_heads", 4),
-        n_layers=saved_args.get("n_layers", 2),
-        ffn_dim=d_model * 2,
-    ).to(device)
-    model.load_state_dict(ckpt["model_state_dict"])
+    model = BalatroTransformer.from_config(saved_args).to(device)
+    missing, unexpected = model.load_state_dict(ckpt["model_state_dict"], strict=False)
+    if missing:
+        print(f"  [compat] loaded legacy checkpoint (initialized new modules: {len(missing)} tensors)")
     model.eval()
     return model, ckpt
 
@@ -140,20 +143,33 @@ def run_episode(
         print(f"\n================ SEED {seed} ({'GREEDY' if greedy else 'SAMPLE'}) ================")
 
     last_header = ""
+    boss_cache = BossBlindCache()
     while True:
         pv = env.player_view()
         raw_table = env._core.action_table()
-        if obs["entity_counts"][4] > 0:
-            enrich_pack_cards_inplace(obs["pack_card"], env.game)
+        enrich_obs_inplace(obs, env.game, boss_cache=boss_cache)
 
         batch_obs = {k: np.expand_dims(v, 0) for k, v in obs.items()}
+        if model.use_rich_obs:
+            rich = extract_rich_obs(obs, env.game, boss_cache=boss_cache)
+            for rk, rv in rich.items():
+                batch_obs[rk] = np.expand_dims(rv, 0)
         cands = encode_action_tables([raw_table], batch_obs["shop_item"], batch_obs["entity_counts"])
+        cand_prev = compute_cand_previews(env.game, raw_table) if model.use_cand_preview else None
+        if model.use_dps_threat:
+            if cand_prev is not None:
+                boss_cache.update_dps(env.game, cand_preview=cand_prev)
+            batch_obs["threat"] = np.expand_dims(
+                boss_cache.compute_threat_features(env.game, cand_preview=cand_prev), 0
+            )
 
         with torch.no_grad():
             obs_t = {k: torch.as_tensor(v, dtype=torch.float32, device=device) for k, v in batch_obs.items()}
             cands_t = {k: torch.as_tensor(v, device=device) for k, v in cands.items()}
+            if cand_prev is not None:
+                cands_t["cand_preview"] = torch.as_tensor(cand_prev, dtype=torch.float32, device=device).unsqueeze(0)
             h, value = model.encode_state(obs_t)
-            logits = model.score_candidates(h, cands_t)[0]
+            logits = model.score_candidates(h, cands_t, obs_t)[0]
             probs = torch.softmax(logits, dim=-1)
             if greedy:
                 act_idx = int(torch.argmax(logits).item())
@@ -163,6 +179,8 @@ def run_episode(
             v_est = float(value[0].item())
 
         chosen_raw = raw_table[act_idx]
+        if chosen_raw[0] == ActionType.RerollBoss:
+            boss_cache.invalidate_boss()
         act_name = ActionType(chosen_raw[0]).name
         action_counts[act_name] += 1
 
